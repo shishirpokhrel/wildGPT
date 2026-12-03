@@ -259,6 +259,7 @@ app.post('/api/chat', async (req, res) => {
 
 // ── Ollama Status ──────────────────────────────────────────────────────────
 app.get('/api/ollama/status', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const base = req.query.url || ollamaBaseUrl;
   const connected = await checkOllamaHealth(base);
   res.json({ connected, url: base });
@@ -266,6 +267,7 @@ app.get('/api/ollama/status', async (req, res) => {
 
 // ── Ollama Models ──────────────────────────────────────────────────────────
 app.get('/api/ollama/models', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const base = req.query.url || ollamaBaseUrl;
   try {
     const ctrl = new AbortController();

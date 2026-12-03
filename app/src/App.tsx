@@ -135,6 +135,13 @@ const STARTER_PROMPTS = [
 ];
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+const cleanAssistantContent = (raw: string): string =>
+  raw
+    .replace(/<think>\s*<\/think>/gi, '')
+    .replace(/<tool_call>\s*<\/tool_call>/gi, '')
+    .replace(/^\s*(?:<\/?tool_call>\s*)+(?![\[{])/i, '')
+    .replace(/^\s+/, '');
+
 const detectLang = (code: string): string => {
   if (code.includes('import React') || code.includes('tsx')) return 'tsx';
   if (code.includes('def ') || (code.includes('import ') && code.includes(':'))) return 'python';
@@ -330,6 +337,8 @@ const Header = ({
   models,
   activeModel,
   onSelectModel,
+  onRefreshModels,
+  isRefreshingModels,
   ollamaConnected,
   hasMessages,
 }: {
@@ -340,12 +349,22 @@ const Header = ({
   models: LLMModel[];
   activeModel: string;
   onSelectModel: (id: string) => void;
+  onRefreshModels: () => Promise<LLMModel[]>;
+  isRefreshingModels: boolean;
   ollamaConnected: boolean;
   hasMessages: boolean;
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const current = models.find(m => m.id === activeModel);
   const label = current?.name || activeModel;
+
+  const toggleMenu = () => {
+    const nextOpen = !menuOpen;
+    setMenuOpen(nextOpen);
+    if (nextOpen) {
+      onRefreshModels();
+    }
+  };
 
   return (
     <header
@@ -367,7 +386,7 @@ const Header = ({
         {/* Quick model picker */}
         <div className="relative">
           <button
-            onClick={() => setMenuOpen(o => !o)}
+            onClick={toggleMenu}
             className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
               isDark
                 ? 'bg-white/[0.04] hover:bg-white/[0.08] border-white/10 text-gray-200'
@@ -394,9 +413,23 @@ const Header = ({
                     : 'bg-white border-gray-200 text-gray-900'
                 }`}
               >
-                <div className="px-3 py-2 text-[11px] uppercase tracking-wider opacity-60 border-b border-white/10 flex items-center justify-between">
+                <div className="px-3 py-2 text-[11px] uppercase tracking-wider opacity-70 border-b border-white/10 flex items-center justify-between">
                   <span>Select Model</span>
-                  <span>{ollamaConnected ? 'Ollama online' : 'Ollama offline'}</span>
+                  <div className="flex items-center gap-2">
+                    <span>{ollamaConnected ? 'Online' : 'Offline'}</span>
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation();
+                        onRefreshModels();
+                      }}
+                      disabled={isRefreshingModels}
+                      title="Refresh installed models"
+                      className="p-1 rounded hover:bg-white/10 text-red-400 disabled:opacity-40"
+                    >
+                      <RefreshCw size={12} className={isRefreshingModels ? 'animate-spin' : ''} />
+                    </button>
+                  </div>
                 </div>
                 <div className="max-h-60 overflow-y-auto p-1.5 space-y-1">
                   {models.map(m => (
@@ -501,7 +534,8 @@ const MessageItem = ({
   onPreviewHtml: (code: string) => void;
   onOpenSettings: () => void;
 }) => {
-  const safeContent = typeof message.content === 'string' ? message.content : String(message.content ?? '');
+  const rawContent = typeof message.content === 'string' ? message.content : String(message.content ?? '');
+  const safeContent = message.type === 'ai' ? cleanAssistantContent(rawContent) : rawContent;
   const [copied, setCopied] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editText, setEditText] = useState(safeContent);
@@ -1009,7 +1043,7 @@ const SettingsModal = ({
                         handleAddModel();
                       }
                     }}
-                    placeholder="e.g. dolphin-mixtral:8x7b"
+                    placeholder="e.g. dolphin3, llama3.2, mistral"
                     className={`flex-1 px-3.5 py-2 rounded-xl text-sm border outline-none focus:border-red-500 ${
                       isDark ? 'bg-black/30 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-900'
                     }`}
@@ -1048,7 +1082,18 @@ const SettingsModal = ({
               </div>
 
               <div className="space-y-2">
-                <p className="text-sm font-medium">Available Models</p>
+                <div className="flex items-center justify-between">
+                  <p className="text-sm font-medium">Available Models</p>
+                  <button
+                    type="button"
+                    onClick={() => onConnectOllama()}
+                    disabled={isOllamaConnecting}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-red-400 hover:bg-red-500/10 disabled:opacity-40"
+                  >
+                    <RefreshCw size={12} className={isOllamaConnecting ? 'animate-spin' : ''} />
+                    {isOllamaConnecting ? 'Refreshing...' : 'Refresh'}
+                  </button>
+                </div>
                 <div className="space-y-2">
                   {models.map(m => {
                     const isActive = activeModel === m.id;
@@ -1431,13 +1476,15 @@ function ChatApp() {
     let nextList: LLMModel[] = [];
     try {
       const res = await fetch(
-        `${SERVER_URL}/api/ollama/status?url=${encodeURIComponent(settings.ollamaUrl)}`
+        `${SERVER_URL}/api/ollama/status?url=${encodeURIComponent(settings.ollamaUrl)}`,
+        { cache: 'no-store' }
       );
       const data = await res.json();
       if (data.connected) {
         setOllamaConnected(true);
         const modelsRes = await fetch(
-          `${SERVER_URL}/api/ollama/models?url=${encodeURIComponent(settings.ollamaUrl)}`
+          `${SERVER_URL}/api/ollama/models?url=${encodeURIComponent(settings.ollamaUrl)}`,
+          { cache: 'no-store' }
         );
         const modelsData = await modelsRes.json();
         const installed: LLMModel[] = (modelsData.models || []).map((m: any) => ({
@@ -1480,10 +1527,8 @@ function ChatApp() {
   }, [settings.ollamaUrl, customModels]);
 
   useEffect(() => {
-    if (settings.autoConnectOllama) {
-      handleConnectOllama();
-    }
-  }, [settings.autoConnectOllama, handleConnectOllama]);
+    handleConnectOllama();
+  }, [handleConnectOllama]);
 
   const handleStopGeneration = () => {
     abortControllerRef.current?.abort();
@@ -1578,8 +1623,9 @@ function ChatApp() {
               const delta = json.message?.content || json.response || '';
               if (delta) {
                 fullContent += delta;
+                const displayContent = cleanAssistantContent(fullContent);
                 setMessages(prev =>
-                  prev.map(m => (m.id === aiMsgId ? { ...m, content: fullContent } : m))
+                  prev.map(m => (m.id === aiMsgId ? { ...m, content: displayContent } : m))
                 );
               }
               if (json.done) break;
@@ -1589,10 +1635,11 @@ function ChatApp() {
           }
         }
 
+        const finalContent = cleanAssistantContent(fullContent);
         setMessages(prev =>
           prev.map(m =>
             m.id === aiMsgId
-              ? { ...m, content: fullContent || '[Empty response from model]', isGenerating: false }
+              ? { ...m, content: finalContent || '[Empty response from model]', isGenerating: false }
               : m
           )
         );
@@ -1688,6 +1735,8 @@ function ChatApp() {
         models={models}
         activeModel={activeModel}
         onSelectModel={setActiveModel}
+        onRefreshModels={handleConnectOllama}
+        isRefreshingModels={isOllamaConnecting}
         ollamaConnected={ollamaConnected}
         hasMessages={messages.length > 0}
       />
