@@ -1,0 +1,15 @@
+{
+  "name": "wildgpt-cli",
+  "version": "1.0.0",
+  "description": "wildGPT CLI — local Ollama AI chat & coding assistant by Shishir",
+  "type": "module",
+  "bin": {
+    "wildgpt": "./bin/wildgpt.js",
+    "wildgpt-cli": "./bin/wildgpt.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "author": "Shishir",
+  "license": "MIT"
+}
