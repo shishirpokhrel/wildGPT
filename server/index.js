@@ -138,7 +138,7 @@ const fetchInstalledModels = async (base) => {
 };
 
 app.post('/api/chat', async (req, res) => {
-  const { messages, model, temperature, stream, ollamaUrl } = req.body;
+  const { messages, model, temperature, numCtx, stream, ollamaUrl } = req.body;
   const base = ollamaUrl || ollamaBaseUrl;
   const requestedModel = resolveOllamaModel(model);
 
@@ -156,8 +156,11 @@ app.post('/api/chat', async (req, res) => {
       body: JSON.stringify({
         model: requestedModel,
         messages,
-        temperature: temperature ?? 0.7,
         stream: stream !== false,
+        options: {
+          temperature: temperature ?? 0.7,
+          num_ctx: numCtx ?? 8192,
+        },
       }),
       signal: ctrl.signal,
     });

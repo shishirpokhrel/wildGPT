@@ -25,6 +25,7 @@ interface LLMModel {
   status: 'connected' | 'disconnected';
   size?: string;
   description: string;
+  isCustom?: boolean;
 }
 
 interface SettingsState {
@@ -54,11 +55,40 @@ const WS_URL = getWsUrl();
 
 const STORAGE_MESSAGES_KEY = 'wildgpt_chat_messages';
 const STORAGE_SETTINGS_KEY = 'wildgpt_chat_settings';
+const STORAGE_ACTIVE_MODEL_KEY = 'wildgpt_active_model';
+const STORAGE_CUSTOM_MODELS_KEY = 'wildgpt_custom_models';
 
-const DEFAULT_SYSTEM_PROMPT =
-  'You are a helpful, clear, and direct AI assistant. Give accurate, well-structured answers.';
+const mergeWithCustomModels = (baseList: LLMModel[], customList: string[]): LLMModel[] => {
+  const result = [...baseList];
+  for (const raw of customList) {
+    const tag = raw.trim();
+    if (!tag) continue;
+    const exists = result.some(
+      m => m.id === tag || m.ollamaModel === tag || m.id === `${tag}:latest`
+    );
+    if (!exists) {
+      result.push({
+        id: tag,
+        name: tag,
+        ollamaModel: tag,
+        status: 'disconnected',
+        description: 'Custom model',
+        isCustom: true,
+      });
+    }
+  }
+  return result;
+};
 
 const DEFAULT_MODELS: LLMModel[] = [
+  {
+    id: 'dolphin-mixtral:8x7b',
+    name: 'dolphin-mixtral:8x7b',
+    ollamaModel: 'dolphin-mixtral:8x7b',
+    status: 'disconnected',
+    size: '26.0GB',
+    description: 'Uncensored Mixtral 8x7B MoE model',
+  },
   {
     id: 'godmoded/llama3-lexi-uncensored',
     name: 'Llama3 Lexi (Ollama)',
@@ -698,6 +728,8 @@ const SettingsModal = ({
   models,
   activeModel,
   onSelectModel,
+  onAddCustomModel,
+  onRemoveCustomModel,
   onConnectOllama,
   isOllamaConnecting,
   ollamaConnected,
@@ -713,7 +745,9 @@ const SettingsModal = ({
   models: LLMModel[];
   activeModel: string;
   onSelectModel: (id: string) => void;
-  onConnectOllama: () => Promise<void>;
+  onAddCustomModel: (name: string, activate: boolean) => string;
+  onRemoveCustomModel: (id: string) => void;
+  onConnectOllama: () => Promise<LLMModel[]>;
   isOllamaConnecting: boolean;
   ollamaConnected: boolean;
   messages: Message[];
@@ -721,12 +755,31 @@ const SettingsModal = ({
   onClearChat: () => void;
 }) => {
   const [tab, setTab] = useState<'models' | 'preferences'>('models');
-  const [pullModelName, setPullModelName] = useState('godmoded/llama3-lexi-uncensored');
+  const [pullModelName, setPullModelName] = useState('');
+  const [activateOnAdd, setActivateOnAdd] = useState(true);
   const [pullStatus, setPullStatus] = useState('');
   const [isPulling, setIsPulling] = useState(false);
+  const wasOpenRef = useRef(false);
 
-  const handlePullModel = async () => {
-    const name = pullModelName.trim();
+  // Refresh installed Ollama models automatically whenever Settings opens
+  useEffect(() => {
+    if (isOpen && !wasOpenRef.current) {
+      onConnectOllama();
+    }
+    wasOpenRef.current = isOpen;
+  }, [isOpen, onConnectOllama]);
+
+  const findMatchingModelId = (targetName: string, list: LLMModel[]) => {
+    const exact = list.find(m => m.id === targetName || m.ollamaModel === targetName);
+    if (exact) return exact.id;
+    const withLatest = list.find(
+      m => m.id === `${targetName}:latest` || m.id.replace(/:latest$/, '') === targetName
+    );
+    return withLatest?.id;
+  };
+
+  const handlePullModel = async (overrideName?: string) => {
+    const name = (overrideName ?? pullModelName).trim();
     if (!name || isPulling) return;
     setIsPulling(true);
     setPullStatus(`Pulling ${name}...`);
@@ -769,13 +822,40 @@ const SettingsModal = ({
         }
       }
       if (!hadError) {
-        setPullStatus(`Ready: ${name}`);
-        await onConnectOllama();
+        const refreshed = await onConnectOllama();
+        const matchedId = findMatchingModelId(name, refreshed);
+        if (activateOnAdd) {
+          const targetId = matchedId || onAddCustomModel(name, true);
+          onSelectModel(targetId);
+          setPullStatus(`Ready & activated: ${targetId}`);
+        } else {
+          setPullStatus(`Ready: ${matchedId || name}`);
+        }
+        if (!overrideName) setPullModelName('');
       }
     } catch (e: any) {
       setPullStatus(`Pull error: ${e.message}`);
     }
     setIsPulling(false);
+  };
+
+  const handleAddModel = () => {
+    const name = pullModelName.trim();
+    if (!name || isPulling) return;
+    const existingId = findMatchingModelId(name, models);
+    if (existingId) {
+      if (activateOnAdd) {
+        onSelectModel(existingId);
+        setPullStatus(`Activated: ${existingId}`);
+      } else {
+        setPullStatus(`Already in model list: ${existingId}`);
+      }
+      setPullModelName('');
+      return;
+    }
+    const addedId = onAddCustomModel(name, activateOnAdd);
+    setPullStatus(activateOnAdd ? `Added & activated: ${addedId}` : `Added to list: ${addedId}`);
+    setPullModelName('');
   };
 
   const handleExport = () => {
@@ -895,60 +975,166 @@ const SettingsModal = ({
               )}
 
               <div className="space-y-2">
-                <p className="text-sm font-medium">Pull Ollama Model</p>
+                <div className="flex items-center justify-between">
+                  <p className="text-sm font-medium">Active Model</p>
+                  <span className="text-xs font-mono text-red-400 truncate max-w-[260px]">
+                    {activeModel}
+                  </span>
+                </div>
+                <select
+                  value={activeModel}
+                  onChange={e => onSelectModel(e.target.value)}
+                  className={`w-full px-3.5 py-2.5 rounded-xl text-sm border outline-none focus:border-red-500 ${
+                    isDark ? 'bg-black/30 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-900'
+                  }`}
+                >
+                  {models.map(m => (
+                    <option key={m.id} value={m.id} className={isDark ? 'bg-[#12141c] text-white' : 'bg-white text-gray-900'}>
+                      {m.name} {m.size ? `(${m.size})` : ''} — {m.status === 'connected' ? 'Installed' : 'Not pulled'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-2.5">
+                <p className="text-sm font-medium">Add or Pull New Model</p>
                 <div className="flex gap-2">
                   <input
                     type="text"
                     value={pullModelName}
                     onChange={e => setPullModelName(e.target.value)}
-                    placeholder="e.g. godmoded/llama3-lexi-uncensored"
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddModel();
+                      }
+                    }}
+                    placeholder="e.g. dolphin-mixtral:8x7b"
                     className={`flex-1 px-3.5 py-2 rounded-xl text-sm border outline-none focus:border-red-500 ${
                       isDark ? 'bg-black/30 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-900'
                     }`}
                   />
                   <button
-                    onClick={handlePullModel}
+                    onClick={handleAddModel}
                     disabled={isPulling || !pullModelName.trim()}
+                    title="Add model tag to list (and activate if checked)"
+                    className={`px-3.5 py-2 rounded-xl text-sm font-medium border disabled:opacity-40 transition-colors ${
+                      isDark
+                        ? 'bg-white/10 hover:bg-white/15 border-white/15 text-white'
+                        : 'bg-gray-100 hover:bg-gray-200 border-gray-300 text-gray-900'
+                    }`}
+                  >
+                    {activateOnAdd ? 'Add & Activate' : 'Add'}
+                  </button>
+                  <button
+                    onClick={() => handlePullModel()}
+                    disabled={isPulling || !pullModelName.trim()}
+                    title="Pull model from Ollama registry"
                     className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white text-sm font-medium"
                   >
-                    {isPulling ? 'Pulling...' : 'Pull'}
+                    {isPulling ? 'Pulling...' : activateOnAdd ? 'Pull & Activate' : 'Pull'}
                   </button>
                 </div>
+                <label className="inline-flex items-center gap-2 text-xs opacity-80 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={activateOnAdd}
+                    onChange={e => setActivateOnAdd(e.target.checked)}
+                    className="accent-red-500 rounded"
+                  />
+                  Activate new model automatically after adding / pulling
+                </label>
                 {pullStatus && <p className="text-xs font-mono opacity-80">{pullStatus}</p>}
               </div>
 
               <div className="space-y-2">
                 <p className="text-sm font-medium">Available Models</p>
                 <div className="space-y-2">
-                  {models.map(m => (
-                    <button
-                      key={m.id}
-                      onClick={() => onSelectModel(m.id)}
-                      className={`w-full flex items-center justify-between p-3 rounded-xl border text-left transition-colors ${
-                        activeModel === m.id
-                          ? 'bg-red-600/15 border-red-500/40'
-                          : isDark
-                          ? 'bg-black/25 border-white/10 hover:bg-white/[0.04]'
-                          : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span
-                          className={`w-2 h-2 rounded-full flex-shrink-0 ${
-                            m.status === 'connected' ? 'bg-emerald-500' : 'bg-gray-500'
-                          }`}
-                        />
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium truncate">{m.name}</p>
-                          <p className="text-xs opacity-60">{m.description}</p>
+                  {models.map(m => {
+                    const isActive = activeModel === m.id;
+                    return (
+                      <div
+                        key={m.id}
+                        onClick={() => onSelectModel(m.id)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            onSelectModel(m.id);
+                          }
+                        }}
+                        className={`w-full flex items-center justify-between p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                          isActive
+                            ? 'bg-red-600/15 border-red-500/40'
+                            : isDark
+                            ? 'bg-black/25 border-white/10 hover:bg-white/[0.04]'
+                            : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full flex-shrink-0 ${
+                              m.status === 'connected' ? 'bg-emerald-500' : 'bg-gray-500'
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium truncate">{m.name}</p>
+                            <p className="text-xs opacity-60 truncate">{m.description}</p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 ml-2 flex-shrink-0">
+                          {m.size && <span className="text-xs opacity-50">{m.size}</span>}
+                          {m.status !== 'connected' && ollamaConnected && (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                handlePullModel(m.ollamaModel);
+                              }}
+                              disabled={isPulling}
+                              className="px-2 py-1 rounded-lg text-[11px] font-medium bg-red-600/20 hover:bg-red-600/30 text-red-400 border border-red-500/30 disabled:opacity-40"
+                            >
+                              Pull
+                            </button>
+                          )}
+                          {m.isCustom && (
+                            <button
+                              type="button"
+                              title="Remove custom model"
+                              onClick={e => {
+                                e.stopPropagation();
+                                onRemoveCustomModel(m.id);
+                              }}
+                              className="p-1 rounded-lg opacity-60 hover:opacity-100 hover:text-red-400 hover:bg-red-500/15"
+                            >
+                              <X size={14} />
+                            </button>
+                          )}
+                          {isActive ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                              <CheckCircle2 size={12} /> Active
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                onSelectModel(m.id);
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                                isDark
+                                  ? 'bg-white/10 hover:bg-white/15 border-white/15 text-gray-200'
+                                  : 'bg-white hover:bg-gray-100 border-gray-300 text-gray-800'
+                              }`}
+                            >
+                              Activate
+                            </button>
+                          )}
                         </div>
                       </div>
-                      <div className="flex items-center gap-2 ml-2">
-                        {m.size && <span className="text-xs opacity-50">{m.size}</span>}
-                        {activeModel === m.id && <CheckCircle2 size={16} className="text-red-400" />}
-                      </div>
-                    </button>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </>
@@ -1129,8 +1315,26 @@ function ChatApp() {
     return [];
   });
 
-  const [models, setModels] = useState<LLMModel[]>(DEFAULT_MODELS);
-  const [activeModel, setActiveModel] = useState(DEFAULT_MODELS[0].id);
+  const [customModels, setCustomModels] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_CUSTOM_MODELS_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+      }
+    } catch {}
+    return [];
+  });
+
+  const [models, setModels] = useState<LLMModel[]>(() =>
+    mergeWithCustomModels(DEFAULT_MODELS, customModels)
+  );
+  const [activeModel, setActiveModel] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_ACTIVE_MODEL_KEY) || DEFAULT_MODELS[0].id;
+    } catch {}
+    return DEFAULT_MODELS[0].id;
+  });
   const [ollamaConnected, setOllamaConnected] = useState(false);
   const [isOllamaConnecting, setIsOllamaConnecting] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -1159,6 +1363,18 @@ function ChatApp() {
   }, [messages]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_ACTIVE_MODEL_KEY, activeModel);
+    } catch {}
+  }, [activeModel]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_CUSTOM_MODELS_KEY, JSON.stringify(customModels));
+    } catch {}
+  }, [customModels]);
+
+  useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isGenerating]);
 
@@ -1185,13 +1401,34 @@ function ChatApp() {
   const resolveModelTag = useCallback(
     (modelId = activeModel) => {
       const found = models.find(m => m.id === modelId);
-      return found?.ollamaModel || found?.id || 'godmoded/llama3-lexi-uncensored';
+      return found?.ollamaModel || found?.id || modelId || 'dolphin-mixtral:8x7b';
     },
     [models, activeModel]
   );
 
-  const handleConnectOllama = useCallback(async () => {
+  const handleAddCustomModel = useCallback((rawName: string, activate: boolean) => {
+    const tag = rawName.trim();
+    setCustomModels(prev => (prev.includes(tag) ? prev : [...prev, tag]));
+    setModels(prev => mergeWithCustomModels(prev, [tag]));
+    if (activate) setActiveModel(tag);
+    return tag;
+  }, []);
+
+  const handleRemoveCustomModel = useCallback(
+    (id: string) => {
+      setCustomModels(prev => prev.filter(c => c !== id));
+      const next = models.filter(m => !(m.id === id && m.isCustom));
+      setModels(next);
+      if (activeModel === id && next.length > 0) {
+        setActiveModel(next[0].id);
+      }
+    },
+    [activeModel, models]
+  );
+
+  const handleConnectOllama = useCallback(async (): Promise<LLMModel[]> => {
     setIsOllamaConnecting(true);
+    let nextList: LLMModel[] = [];
     try {
       const res = await fetch(
         `${SERVER_URL}/api/ollama/status?url=${encodeURIComponent(settings.ollamaUrl)}`
@@ -1212,22 +1449,35 @@ function ChatApp() {
           description: 'Installed Ollama model',
         }));
 
+        const base = installed.length > 0 ? installed : DEFAULT_MODELS;
+        nextList = mergeWithCustomModels(base, customModels);
+        setModels(nextList);
+
         if (installed.length > 0) {
-          setModels(installed);
-          setActiveModel(prev => (installed.some(m => m.id === prev) ? prev : installed[0].id));
-        } else {
-          setModels(DEFAULT_MODELS);
+          setActiveModel(prev => {
+            const exact = nextList.find(m => m.id === prev || m.id === `${prev}:latest`);
+            return exact ? exact.id : installed[0].id;
+          });
         }
       } else {
         setOllamaConnected(false);
-        setModels(prev => prev.map(m => ({ ...m, status: 'disconnected' as const })));
+        nextList = mergeWithCustomModels(DEFAULT_MODELS, customModels).map(m => ({
+          ...m,
+          status: 'disconnected' as const,
+        }));
+        setModels(nextList);
       }
     } catch {
       setOllamaConnected(false);
-      setModels(prev => prev.map(m => ({ ...m, status: 'disconnected' as const })));
+      nextList = mergeWithCustomModels(DEFAULT_MODELS, customModels).map(m => ({
+        ...m,
+        status: 'disconnected' as const,
+      }));
+      setModels(nextList);
     }
     setIsOllamaConnecting(false);
-  }, [settings.ollamaUrl]);
+    return nextList;
+  }, [settings.ollamaUrl, customModels]);
 
   useEffect(() => {
     if (settings.autoConnectOllama) {
@@ -1243,12 +1493,16 @@ function ChatApp() {
   };
 
   const buildHistory = (historySource: Message[], nextUserText: string) => {
-    const sys = settings.systemPrompt.trim() || DEFAULT_SYSTEM_PROMPT;
+    const sys = settings.systemPrompt.trim();
     const recent = historySource.slice(-20).map(m => ({
       role: m.type === 'user' ? 'user' : 'assistant',
       content: m.content,
     }));
-    return [{ role: 'system', content: sys }, ...recent, { role: 'user', content: nextUserText }];
+    return [
+      ...(sys ? [{ role: 'system', content: sys }] : []),
+      ...recent,
+      { role: 'user', content: nextUserText },
+    ];
   };
 
   const sendMessage = useCallback(
@@ -1565,6 +1819,8 @@ function ChatApp() {
         models={models}
         activeModel={activeModel}
         onSelectModel={setActiveModel}
+        onAddCustomModel={handleAddCustomModel}
+        onRemoveCustomModel={handleRemoveCustomModel}
         onConnectOllama={handleConnectOllama}
         isOllamaConnecting={isOllamaConnecting}
         ollamaConnected={ollamaConnected}
